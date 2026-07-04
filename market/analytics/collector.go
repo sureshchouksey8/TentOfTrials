@@ -304,6 +304,8 @@ type Collector struct {
 	dropped       int64
 	collectors    []MetricCollector
 	enricher      func(*MetricSample)
+	tagCache      map[string]map[string]struct{}
+	maxTags       int
 }
 
 // MetricCollector is an interface for sub-collectors that gather
@@ -326,6 +328,8 @@ func NewCollector() *Collector {
 		flushInterval: 10 * time.Second,
 		maxBacklog:    10000,
 		stopCh:        make(chan struct{}),
+		tagCache:      make(map[string]map[string]struct{}),
+		maxTags:       1000,
 	}
 }
 
@@ -395,8 +399,33 @@ func (c *Collector) Record(sample MetricSample) bool {
 	if c.enricher != nil {
 		c.enricher(&sample)
 	}
+
+	tagStr := ""
+	if len(sample.Tags) > 0 {
+		var parts []string
+		for _, t := range sample.Tags {
+			parts = append(parts, t.Key+"="+t.Value)
+		}
+		sort.Strings(parts)
+		tagStr = strings.Join(parts, ";")
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.tagCache != nil {
+		if _, ok := c.tagCache[sample.Name]; !ok {
+			c.tagCache[sample.Name] = make(map[string]struct{})
+		}
+		if _, exists := c.tagCache[sample.Name][tagStr]; !exists {
+			if len(c.tagCache[sample.Name]) >= c.maxTags {
+				c.dropped++
+				return false
+			}
+			c.tagCache[sample.Name][tagStr] = struct{}{}
+		}
+	}
+
 	if len(c.samples) >= c.maxBacklog {
 		c.dropped++
 		return false
