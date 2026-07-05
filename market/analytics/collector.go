@@ -304,6 +304,7 @@ type Collector struct {
 	dropped       int64
 	collectors    []MetricCollector
 	enricher      func(*MetricSample)
+	tagSets       map[string]map[string]struct{}
 }
 
 // MetricCollector is an interface for sub-collectors that gather
@@ -326,6 +327,7 @@ func NewCollector() *Collector {
 		flushInterval: 10 * time.Second,
 		maxBacklog:    10000,
 		stopCh:        make(chan struct{}),
+		tagSets:       make(map[string]map[string]struct{}),
 	}
 }
 
@@ -386,6 +388,30 @@ func (c *Collector) RegisterCollector(mc MetricCollector) {
 	c.collectors = append(c.collectors, mc)
 }
 
+func canonicalizeTags(tags []MetricTag) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	sorted := make([]MetricTag, len(tags))
+	copy(sorted, tags)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Key == sorted[j].Key {
+			return sorted[i].Value < sorted[j].Value
+		}
+		return sorted[i].Key < sorted[j].Key
+	})
+	var sb strings.Builder
+	for i, t := range sorted {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(t.Key)
+		sb.WriteByte('=')
+		sb.WriteString(t.Value)
+	}
+	return sb.String()
+}
+
 // Record adds a metric sample to the collector's buffer.
 // If the backlog is full, the sample is dropped and the drop counter
 // is incremented. Returns true if the sample was recorded, false if dropped.
@@ -397,6 +423,25 @@ func (c *Collector) Record(sample MetricSample) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.tagSets == nil {
+		c.tagSets = make(map[string]map[string]struct{})
+	}
+	metricSets, ok := c.tagSets[sample.Name]
+	if !ok {
+		metricSets = make(map[string]struct{})
+		c.tagSets[sample.Name] = metricSets
+	}
+
+	tagStr := canonicalizeTags(sample.Tags)
+	if _, exists := metricSets[tagStr]; !exists {
+		if len(metricSets) >= 1000 {
+			sample.Tags = nil
+		} else {
+			metricSets[tagStr] = struct{}{}
+		}
+	}
+
 	if len(c.samples) >= c.maxBacklog {
 		c.dropped++
 		return false
